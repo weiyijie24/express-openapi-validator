@@ -1,4 +1,3 @@
-import { zipObject } from './util';
 import { pathToRegexp } from 'path-to-regexp';
 import { Response, NextFunction } from 'express';
 import { OpenApiContext } from '../framework/openapi.context';
@@ -18,8 +17,10 @@ export function applyOpenApiMetadata(
   responseApiDoc: OpenAPIV3.DocumentV3 | OpenAPIV3.DocumentV3_1,
 ): OpenApiRequestHandler {
   // Preserve the loader's route order and keep matchers local to this spec.
-  const routes = Object.entries(openApiContext.expressRouteMap);
-  const matchersByOptions = new Map<string, ReturnType<typeof pathToRegexp>[]>();
+  const routes = Object.entries(openApiContext.expressRouteMap) as [
+    string, { _openApiRoute: string; pathKey: string; serverCaptures: number },
+  ][];
+  const matchersByOptions = new Map<number, ReturnType<typeof pathToRegexp>[]>();
 
   return (req: OpenApiRequest, res: Response, next: NextFunction): void => {
     // note base path is empty when path is fully qualified i.e. req.path.startsWith('')
@@ -78,9 +79,11 @@ export function applyOpenApiMetadata(
     useRequestUrl: boolean,
     sensitive: boolean,
   ): OpenApiRequestMetadata {
-    const path = (useRequestUrl ? req.url : req.originalUrl).split('?')[0];
+    const url = useRequestUrl ? req.url : req.originalUrl;
+    const query = url.indexOf('?');
+    const path = query === -1 ? url : url.slice(0, query);
     const strict = !!req.app.enabled('strict routing');
-    const optionsKey = `${strict}-${sensitive}`;
+    const optionsKey = (strict ? 2 : 0) + (sensitive ? 1 : 0);
     let matchers = matchersByOptions.get(optionsKey);
     if (!matchers) {
       matchers = [];
@@ -97,15 +100,16 @@ export function applyOpenApiMetadata(
       const matchedRoute = regexp.exec(path);
       if (matchedRoute) {
         const [expressRoute, methods] = routes[i];
-        const { openApiRoute } = openApiContext.routePair(expressRoute);
-        const pathKey = openApiRoute.substring((<any>methods).basePath.length);
+        const { _openApiRoute: openApiRoute, pathKey, serverCaptures } = methods;
         const method = req.method.toLowerCase();
         const schema = openApiContext.apiDoc.paths[pathKey][method];
         const _schema = responseApiDoc?.paths[pathKey][method];
-        const paramKeys = keys.map((k) => k.name);
         try {
-          const paramsVals = matchedRoute.slice(1).map(decodeURIComponent);
-          const pathParams = zipObject(paramKeys, paramsVals);
+          // Server captures precede operation captures and may share their names.
+          const pathParams = {};
+          for (let j = serverCaptures; j < keys.length; j++) {
+            pathParams[keys[j].name] = decodeURIComponent(matchedRoute[j + 1]);
+          }
 
           const r = {
             schema,

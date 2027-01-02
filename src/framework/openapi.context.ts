@@ -1,6 +1,6 @@
-import { pathToRegexp } from 'path-to-regexp';
+import { parse, pathToRegexp } from 'path-to-regexp';
 import { OpenAPIV3, OpenApiRequest, OpenApiRequestMetadata } from './types';
-import { Spec, RouteMetadata, toExpressParams } from './openapi.spec.loader';
+import { Spec, RouteMetadata, toExpressBase } from './openapi.spec.loader';
 
 // Installed copies must agree on the last match, even if their serials collide.
 // Keep it separate from public metadata that application hooks can copy.
@@ -24,11 +24,11 @@ export class OpenApiContext {
   public readonly serial: number;
   // Serial numbers can repeat across separately installed copies of the library.
   public readonly requestMetadata = new WeakSet<OpenApiRequestMetadata>();
-  private readonly basePaths: string[];
+
+  readonly serverParamNames = new Set<string>();
   private readonly staticBasePaths: string[] = [];
   private readonly templatedBasePaths: string[] = [];
-  private templatedMatchersCaseInsensitive: RegExp[] = null;
-  private templatedMatchersCaseSensitive: RegExp[] = null;
+  private readonly templatedMatchers: RegExp[][] = [];
   private readonly ignorePaths: RegExp | Function;
 
   constructor(
@@ -38,10 +38,20 @@ export class OpenApiContext {
     useRequestUrl = false,
   ) {
     this.apiDoc = spec.apiDoc;
-    this.basePaths = spec.basePaths;
+    const serverCaptures = new Map<string, number>();
     for (const bp of spec.basePaths) {
       if (bp.includes('{')) {
-        this.templatedBasePaths.push(toExpressParams(bp.replace(/\/$/, '')));
+        const base = bp.replace(/\/$/, '');
+        const template = toExpressBase(base);
+        this.templatedBasePaths.push(template);
+        let count = 0;
+        for (const token of parse(template).tokens) {
+          if (token.type === 'param' || token.type === 'wildcard') {
+            this.serverParamNames.add(token.name);
+            count++;
+          }
+        }
+        serverCaptures.set(base, count);
       } else {
         this.staticBasePaths.push(bp);
       }
@@ -49,7 +59,7 @@ export class OpenApiContext {
     this.routes = spec.routes;
     this.ignorePaths = ignorePaths;
     this.ignoreUndocumented = ignoreUndocumented;
-    this.buildRouteMaps(spec.routes);
+    this.buildRouteMaps(spec.routes, serverCaptures);
     this.useRequestUrl = useRequestUrl;
     // 5.7.2 installs serial-only response hooks even on ignored routes.
     // Keep public matches outside its positive range. Current installations
@@ -70,7 +80,9 @@ export class OpenApiContext {
     }
     if (this.templatedBasePaths.length > 0) {
       for (const regexp of this.getTemplatedMatchers(caseSensitive)) {
-        if (regexp.test(path) && !this.shouldIgnoreRoute(path)) {
+        // Sticky matching exposes the end of the prefix without allocating a match array.
+        regexp.lastIndex = 0;
+        if (regexp.test(path) && path[regexp.lastIndex] === '/' && !this.shouldIgnoreRoute(path)) {
           return true;
         }
       }
@@ -79,20 +91,15 @@ export class OpenApiContext {
   }
 
   private getTemplatedMatchers(caseSensitive: boolean): RegExp[] {
-    if (caseSensitive) {
-      if (!this.templatedMatchersCaseSensitive) {
-        this.templatedMatchersCaseSensitive = this.templatedBasePaths.map(
-          (bp) => pathToRegexp(bp, { end: false, sensitive: true }).regexp,
-        );
-      }
-      return this.templatedMatchersCaseSensitive;
-    }
-    if (!this.templatedMatchersCaseInsensitive) {
-      this.templatedMatchersCaseInsensitive = this.templatedBasePaths.map(
-        (bp) => pathToRegexp(bp, { end: false, sensitive: false }).regexp,
-      );
-    }
-    return this.templatedMatchersCaseInsensitive;
+    const mode = caseSensitive ? 1 : 0;
+    return this.templatedMatchers[mode] ??= this.templatedBasePaths.map((bp) => {
+      const { regexp } = pathToRegexp(bp, {
+        end: false,
+        trailing: false,
+        sensitive: caseSensitive,
+      });
+      return new RegExp(regexp.source, regexp.flags + 'y');
+    });
   }
 
   public shouldIgnoreRoute(path: string) {
@@ -118,7 +125,7 @@ export class OpenApiContext {
   }
 
   // side-effecting builds express/openapi route maps
-  private buildRouteMaps(routes: RouteMetadata[]): void {
+  private buildRouteMaps(routes: RouteMetadata[], serverCaptures: Map<string, number>): void {
     for (const route of routes) {
       const { basePath, expressRoute, openApiRoute, method } = route;
       const routeMethods = this.expressRouteMap[expressRoute];
@@ -131,6 +138,8 @@ export class OpenApiContext {
         const routeMethod = { [route.method]: schema };
         const routeDetails = {
           basePath,
+          pathKey,
+          serverCaptures: serverCaptures.get(basePath) ?? 0,
           _openApiRoute: openApiRoute,
           _expressRoute: expressRoute,
           ...routeMethod,

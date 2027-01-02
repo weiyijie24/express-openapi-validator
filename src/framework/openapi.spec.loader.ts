@@ -39,9 +39,9 @@ const routeSortKey = (route: string) => {
     : key;
 };
 
-export const sortRoutes = (r1, r2) => {
-  const e1 = routeSortKey(r1.expressRoute);
-  const e2 = routeSortKey(r2.expressRoute);
+export const sortRoutes = (r1, r2, keys?: Map<RouteMetadata, string>) => {
+  const e1 = keys?.get(r1) ?? routeSortKey(r1.expressRoute);
+  const e2 = keys?.get(r2) ?? routeSortKey(r2.expressRoute);
   if (e1.startsWith(e2)) return -1;
   else if (e2.startsWith(e1)) return 1;
   return e1 > e2 ? 1 : -1;
@@ -102,6 +102,13 @@ export function toExpressParams(path: string, pathParams: string[] = []): string
   return stringify(new TokenData(tokens));
 }
 
+// Keep server captures separate from parent mount parameters. Express 4 also
+// requires unquoted names that do not collide with Object.prototype.
+export const serverParamPrefix = '__eovServer_';
+export function toExpressBase(path: string): string {
+  return path && toExpressParams(path.replace(/{(\w+)}/g, `{${serverParamPrefix}$1}`));
+}
+
 export class OpenApiSpecLoader {
   private readonly framework: OpenAPIFramework;
   constructor(opts: OpenAPIFrameworkArgs) {
@@ -114,6 +121,7 @@ export class OpenApiSpecLoader {
 
   private async discoverRoutes(): Promise<DiscoveredRoutes> {
     const routes: RouteMetadata[] = [];
+    const sortKeys = new Map<RouteMetadata, string>();
     // const basePaths = this.framework.basePaths;
     // let apiDoc: OpenAPIV3.DocumentV3 | OpenAPIV3.DocumentV3_1 = null;
     // let basePaths: string[] = null;
@@ -123,6 +131,10 @@ export class OpenApiSpecLoader {
         const basePaths = ctx.basePaths;
         for (const bpa of basePaths) {
           const bp = bpa.replace(/\/$/, '');
+          const expressBase = toExpressBase(bp);
+          // Sort server variables after literals but before operation parameters (~).
+          // A variable's spelling must not let /{id}/ping shadow /ping.
+          const sortBase = bp.includes('{') ? bp.replace(/{[^}]+}/g, '}') : expressBase;
           if (apiDoc.paths) {
             for (const [path, methods] of Object.entries(apiDoc.paths)) {
               for (const [method, schema] of Object.entries(methods)) {
@@ -142,15 +154,16 @@ export class OpenApiSpecLoader {
                   .map(param => param.name);
 
                 const openApiRoute = `${bp}${path}`;
-                const expressRoute = toExpressParams(openApiRoute, pathParams);
-
-                routes.push({
+                const operation = toExpressParams(path, pathParams);
+                const route = {
                   basePath: bp,
-                  expressRoute,
+                  expressRoute: expressBase + operation,
                   openApiRoute,
                   method: method.toUpperCase(),
                   pathParams: Array.from(new Set(pathParams)),
-                });
+                };
+                sortKeys.set(route, routeSortKey(sortBase + operation));
+                routes.push(route);
               }
             }
           }
@@ -158,7 +171,7 @@ export class OpenApiSpecLoader {
       },
     });
 
-    routes.sort(sortRoutes);
+    routes.sort((a, b) => sortRoutes(a, b, sortKeys));
 
     serial = serial + 1;
     return {

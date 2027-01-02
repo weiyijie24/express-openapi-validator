@@ -6,7 +6,7 @@ import * as middlewares from './middlewares';
 import { Application, Response, NextFunction, Router } from 'express';
 import { pathToRegexp } from 'path-to-regexp';
 import { OpenApiContext, routeMatch } from './framework/openapi.context';
-import { Spec } from './framework/openapi.spec.loader';
+import { Spec, serverParamPrefix } from './framework/openapi.spec.loader';
 import {
   NormalizedOpenApiValidatorOpts,
   OpenApiValidatorOpts,
@@ -46,6 +46,7 @@ interface MiddlewareContext {
 export class OpenApiValidator {
   readonly options: NormalizedOpenApiValidatorOpts;
   readonly ajvOpts: AjvOptions;
+  private readonly handlerParents = new WeakMap<OpenApiRequest, OpenApiRequest['params']>();
 
   constructor(options: OpenApiValidatorOpts) {
     if (options.validateApiSpec == null) options.validateApiSpec = true;
@@ -226,18 +227,32 @@ export class OpenApiValidator {
 
     // op handler middleware
     if (this.options.operationHandlers) {
-      let router: Router = null;
+      let dispatch: express.RequestHandler;
       middlewares.push(function operationHandlersMiddleware(req, res, next) {
-        if (router) return router(req, res, next);
+        if (dispatch) return dispatch(req, res, next);
         return pContext
-          .then(({context}) =>
-            self.installOperationHandlers(
+          .then(async ({ context }) => {
+            const router = await self.installOperationHandlers(
               req.baseUrl,
               context,
               !!req.app?.enabled('case sensitive routing'),
-            ),
-          )
-          .then((installedRouter) => (router = installedRouter)(req, res, next))
+            );
+            // Static and enum-only servers dispatch directly to Express.
+            dispatch = router;
+            if (req.baseUrl && context.serverParamNames.size) {
+              dispatch = (request: OpenApiRequest, response, done) => {
+                // Preserve inherited values before Express merges server captures.
+                for (const name in request.params) {
+                  if (name.startsWith(serverParamPrefix)) {
+                    self.handlerParents.set(request, request.params);
+                    break;
+                  }
+                }
+                return router(request, response, done);
+              };
+            }
+            return dispatch(req, res, next);
+          })
           .catch(next);
       });
     }
@@ -322,9 +337,23 @@ export class OpenApiValidator {
     caseSensitive = false,
   ): Promise<Router> {
     const router = express.Router({ mergeParams: true });
+    const mountDepth = baseUrl ? baseUrl.split('/').length - 1 : 0;
     const basePathMatchers = new Map<string, RegExp>();
 
     this.installPathParams(router, context);
+    for (const name of context.serverParamNames) {
+      router.param(name, (req: OpenApiRequest, _res, next) => {
+        if (req.openapi && !Object.prototype.hasOwnProperty.call(req.openapi.pathParams, name)) {
+          const parent = baseUrl && this.handlerParents.get(req);
+          if (parent && Object.prototype.hasOwnProperty.call(parent, name)) {
+            req.params[name] = parent[name];
+          } else {
+            delete req.params[name];
+          }
+        }
+        next();
+      });
+    }
 
     for (const route of context.routes) {
       const { method, basePath: routeBasePath, expressRoute } = route;
@@ -339,25 +368,25 @@ export class OpenApiValidator {
         const { basePath, resolver } = this.options.operationHandlers;
         let path = expressRoute;
         if (baseUrl) {
-          if (expressRoute.indexOf(baseUrl) === 0) {
-            path = expressRoute.substring(baseUrl.length);
+          if (expressRoute.startsWith(baseUrl + '/') || expressRoute === baseUrl) {
+            path = expressRoute.slice(baseUrl.length) || '/';
           } else if (routeBasePath.includes('{')) {
-            const routeSegments = expressRoute.split('/').filter(Boolean);
-            const mountSegmentCount = baseUrl.split('/').filter(Boolean).length;
-            if (mountSegmentCount <= routeSegments.length) {
-              const expressBasePath = `/${routeSegments
-                .slice(0, mountSegmentCount)
-                .join('/')}`;
-              let matcher = basePathMatchers.get(expressBasePath);
-              if (!matcher) {
-                matcher = pathToRegexp(expressBasePath, {
-                  sensitive: caseSensitive,
-                }).regexp;
-                basePathMatchers.set(expressBasePath, matcher);
-              }
-              if (matcher.test(baseUrl)) {
-                path = `/${routeSegments.slice(mountSegmentCount).join('/')}`;
-              }
+            // Find the mount boundary without normalizing empty or trailing segments.
+            let end = 0;
+            for (let i = 0; i < mountDepth && end !== -1; i++) {
+              end = expressRoute.indexOf('/', end + 1);
+            }
+            const prefix = end === -1 ? expressRoute : expressRoute.slice(0, end);
+            let matcher = basePathMatchers.get(prefix);
+            if (!matcher) {
+              matcher = pathToRegexp(prefix, {
+                sensitive: caseSensitive,
+                trailing: false,
+              }).regexp;
+              basePathMatchers.set(prefix, matcher);
+            }
+            if (matcher.test(baseUrl)) {
+              path = expressRoute.slice(prefix.length) || '/';
             }
           }
         }
